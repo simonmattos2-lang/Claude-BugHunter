@@ -405,7 +405,8 @@ _KILL_HINTS = ("cdn.", "static.", "assets.", "img.", "images.", "media.", "fonts
 
 def _rank_host(host: str) -> tuple[str, str]:
     h = host.lower()
-    if any(k in h for k in _P1_HINTS):
+    # A hint must start a label (or a dash-separated part): "latest." is not "test."
+    if any(re.search(rf"(?:^|[.-]){re.escape(k)}", h) for k in _P1_HINTS):
         return "P1", "high-value surface (api/auth/admin/non-prod)"
     if any(h.startswith(k) for k in _KILL_HINTS):
         return "KILL", "static/CDN host — low yield"
@@ -662,7 +663,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
 # ============================================================
 def parse_finding_metadata(text: str) -> dict:
     """Best-effort parse of YAML-ish frontmatter + section content."""
-    md = {"title": "", "severity": "Medium", "asset": "", "endpoint": "",
+    md = {"title": "", "severity": "", "asset": "", "endpoint": "",
           "summary": "", "steps": "", "impact": "", "remediation": ""}
     # YAML frontmatter
     m = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.S)
@@ -673,15 +674,21 @@ def parse_finding_metadata(text: str) -> dict:
                 k, _, v = line.partition(":")
                 md[k.strip().lower()] = v.strip().strip('"').strip("'")
         body = m.group(2)
-    # Section grabbers
-    for key, pat in [
-        ("summary", r"##\s*(?:summary|description)\s*\n(.+?)(?=\n##|\Z)"),
-        ("steps", r"##\s*(?:steps|reproduction|reproduce|poc)\s*\n(.+?)(?=\n##|\Z)"),
-        ("impact", r"##\s*impact\s*\n(.+?)(?=\n##|\Z)"),
-        ("remediation", r"##\s*(?:remediation|fix|mitigation)\s*\n(.+?)(?=\n##|\Z)"),
+    # Inline fields, as our own drafts write them: "**Severity:** High"
+    for key in ("severity", "asset", "endpoint"):
+        m = re.search(rf"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?{key}(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*(\S.*?)[ \t]*$",
+                      body, re.I | re.M)
+        if m and not md[key]:
+            md[key] = m.group(1)
+    # Sections. The heading only has to start with a known name ("Steps to reproduce").
+    for key, names in [
+        ("summary", r"summary|description"),
+        ("steps", r"steps|reproduction|reproduce|how to reproduce|poc|proof[ -]of[ -]concept"),
+        ("impact", r"impact"),
+        ("remediation", r"(?:suggested |recommended )?(?:remediation|fix|mitigation)"),
     ]:
-        m = re.search(pat, body, re.I | re.S)
-        if m and not md.get(key):
+        m = re.search(rf"^##[ \t]*(?:{names})\b[^\n]*\n(.*?)(?=^##[ \t]|\Z)", body, re.I | re.S | re.M)
+        if m and not md[key]:
             md[key] = m.group(1).strip()
     # First line as title if missing
     if not md["title"]:
