@@ -1,0 +1,44 @@
+name: engine-tests
+
+# Runs the engine self-tests and the regression suite in tests/. Network-free
+# (loopback only), no external dependencies — stdlib Python only.
+
+on:
+  pull_request:
+    paths:
+      - "engine/**"
+      - "cbh/**"
+      - "tests/**"
+      - "scripts/hunt.sh"
+      - ".github/workflows/engine-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "engine/**"
+      - "cbh/**"
+      - "tests/**"
+      - "scripts/hunt.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: engine + cbh tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: engine self-tests
+        run: |
+          python3 engine/scope.py --selftest
+          for m in state memory agent recon; do python3 "engine/$m.py"; done
+      - name: regression suite
+        run: python3 -m unittest discover -s tests -v
+      - name: engine dry run (mock agents)
+        run: |
+          BUGHUNTER_MEMORY_DIR="$RUNNER_TEMP/mem" python3 engine/engine.py \
+            --scope engine/engagement.example.json --base "$RUNNER_TEMP/eng" --mock --hunt

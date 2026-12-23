@@ -71,6 +71,9 @@ class Engine:
                "(no third-party APIs / CDNs / SaaS such as emailjs, salesforce, google, etc.), even to 'prove' a "
                "finding. If proof would require touching an out-of-scope host/service, DO NOT do it — report the "
                "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n")
+        if self.scope.out_of_scope:
+            roe += ("- EXCLUDED (deny wins, even under an in-scope domain): "
+                    f"{', '.join(self.scope.out_of_scope)}. NEVER contact these; do not follow redirects to them.\n")
         if not self.allow_intrusive:
             roe += ("- READ-ONLY / NON-DESTRUCTIVE: do NOT perform any state-changing or intrusive action — no sending "
                     "emails, no writes/updates/deletes, no cache purge/revalidate, no account creation, no spam, no "
@@ -85,7 +88,7 @@ class Engine:
         """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?"""
         blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")),
                          " ".join(f.get("hosts_contacted") or [])])
-        hosts = set(re.findall(r'https?://([A-Za-z0-9.\-]+)', blob)) | set(f.get("hosts_contacted") or [])
+        hosts = set(re.findall(r'https?://[A-Za-z0-9.\-]+(?::\d+)?', blob)) | set(f.get("hosts_contacted") or [])
         return sorted({h for h in hosts if h and not self.scope.in_scope_host(h)})
 
     # ---------------- osint (deterministic scope expansion) ----------------
@@ -110,13 +113,12 @@ class Engine:
         it. The apex alone is usually a marketing page; the real surface is on subdomains."""
         import osint as O
         from urllib.parse import urlparse
-        apexes = {".".join((urlparse(s).hostname or "").split(".")[-2:]) for s in self.scope.seeds}
         subs = set()
-        for apex in sorted(a for a in apexes if a):
+        for apex in self.scope.enum_domains(seeds_only=True):
             subs |= O.enumerate_subdomains(apex, log=self.eng.log)
         in_scope = [s for s in sorted(subs) if self.scope.in_scope_host(s)]
         self.eng.log(f"expand: {len(subs)} subdomain(s) -> {len(in_scope)} in scope; probing liveness...")
-        live, _ = O.probe_hosts(in_scope, log=self.eng.log)
+        live, _ = O.probe_hosts(in_scope, self.scope, log=self.eng.log)
         new_seeds = sorted({t["url"] for t in live if t.get("url")})
         if new_seeds:
             self.scope.seeds = new_seeds
@@ -135,17 +137,20 @@ class Engine:
             return
         if self.expand:
             self._expand_scope()
+        self.scope.seeds = self.scope.allowed_seeds(log=self.eng.log)
         import recon as R, osint as O  # deterministic recon: service/tech + endpoints + secrets + params
         from urllib.parse import urlparse
         # service / tech fingerprint of the seed target(s) — per-target (NOT subdomain enum)
-        seed_hosts = sorted({urlparse(s).hostname for s in self.scope.seeds if urlparse(s).hostname})
-        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log)
+        seed_hosts = sorted({urlparse(s if "://" in s else "//" + s).netloc.rpartition("@")[2]
+                             for s in self.scope.seeds})          # keep the port
+        tech, _ = O.probe_hosts(seed_hosts, self.scope, log=self.eng.log)
         self.eng.state["targets"] = tech
         self.eng.save()
         for t in tech:
             self.eng.log(f"recon: service {t.get('host')} [{t.get('status')}] · {', '.join(t.get('tech', [])) or 'tech?'}")
         plat = R.platform_recon(self.scope, log=self.eng.log)        # .well-known / Firebase / OAuth / robots
-        api = R.openapi_recon(self.scope, log=self.eng.log)          # OpenAPI schema -> categorized + auth-sweep
+        api = R.openapi_recon(self.scope, log=self.eng.log,          # OpenAPI schema -> categorized + auth-sweep
+                              allow_intrusive=self.allow_intrusive)
         endpoints, oos = R.spa_recon(self.scope, log=self.eng.log)   # current API endpoints + JS secrets
         params = R.gather_params(self.scope, log=self.eng.log)       # all input parameters (gau historical)
         # categorize every (endpoint | param) into its applicable attack classes, expand to work units
@@ -243,7 +248,7 @@ class Engine:
         for it in wl:
             if not self.scope.in_scope_host(it["url"]):     # belt-and-suspenders scope gate
                 self.eng.log(f"hunt: REFUSING out-of-scope {it['url']} ({self.scope.reject_reason(it['url'])})")
-                self.eng.mark_tested(it)
+                self.eng.mark_tested(it, skipped=True)
                 continue
             if self.use_memory:
                 d = memory.skip_decision(memory._host(it["url"]), tech, it)
@@ -252,7 +257,7 @@ class Engine:
                                  f"{it.get('vuln_class')}@{it['url']}")
                     if d["carry"]:
                         self.eng.confirm(d["carry"], d["carry"]["verdict"])
-                    self.eng.mark_tested(it)
+                    self.eng.mark_tested(it, skipped=True)
                     continue
             todo.append(it)
         self.eng.log(f"hunt: testing {len(todo)} item(s), {self.parallel} at a time")
@@ -315,9 +320,8 @@ class Engine:
     # ---------------- validate ----------------
     def validate(self):
         self.eng.set_phase("validate")
-        pending = [c for c in self.eng.state["candidates"]
-                   if not any(cf.get("url") == c["url"] and cf.get("vuln_class") == c["vuln_class"]
-                              for cf in self.eng.state["confirmed"])]
+        done = {self.eng._key(cf) for cf in self.eng.state["confirmed"]}
+        pending = [c for c in self.eng.state["candidates"] if self.eng._key(c) not in done]
         self.eng.log(f"validate: {len(pending)} candidate(s) to adversarially verify, {self.parallel} at a time")
         for c, v in self._run_parallel(self._validate_agent, pending):
             if v and v.get("real"):
@@ -330,7 +334,13 @@ class Engine:
                     self.eng.log(f"memory: capture skipped ({e})")
                 self.eng.log(f"validate: CONFIRMED {c['vuln_class']} @ {c['url']} ({v.get('severity','')})"
                              + (f" ⚠ scope-flagged: {', '.join(c['scope_warning'])}" if c.get('scope_warning') else ''))
+            elif not v or v.get("errored"):
+                # The verifier never reached a verdict: not a false positive. Stays pending.
+                self.eng.log(f"validate: ⚠ NOT verified ({(v or {}).get('reason', 'worker-exception')}) — "
+                             f"left for retry: {c['vuln_class']} @ {c['url']}")
             else:
+                c["rejected"] = True
+                self.eng.save()
                 self.eng.log(f"validate: rejected (false positive) {c['vuln_class']} @ {c['url']} — "
                              f"{(v or {}).get('reason', 'no verdict')}")
 
@@ -349,8 +359,8 @@ class Engine:
         r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
         if r.get("error"):
             self.eng.log(f"validate agent error: {r['error']}")
-            return {"real": False, "reason": f"verify error: {r['error']}"}
-        return A.extract_json(r["result"]) or {"real": False, "reason": "no verdict"}
+            return {"real": False, "errored": True, "reason": f"verify error: {r['error']}"}
+        return A.extract_json(r["result"]) or {"real": False, "errored": True, "reason": "no verdict"}
 
     # ---------------- report ----------------
     def report(self):
@@ -383,7 +393,11 @@ class Engine:
         open(path, "w").write("\n".join(lines))
         self.eng.log(f"report: wrote {len(c)} confirmed finding(s) -> {path}")
         try:
-            memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"], self.eng.state["confirmed"])
+            # Only real negatives feed the ledger: not skipped items, nor candidates still unverified.
+            unproven = set(self.eng.state.get("skipped", [])) | {
+                self.eng._key(x) for x in self.eng.state["candidates"] if not x.get("rejected")}
+            memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"],
+                              self.eng.state["confirmed"], unproven)
         except Exception as e:
             self.eng.log(f"memory: rollup skipped ({e})")
         return path
