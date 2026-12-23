@@ -17,38 +17,65 @@ heuristic (the agent is reserved for the HUNT phase, where judgment is needed).
 
 stdlib-only fallback; uses `requests` if available (gzip/redirects handled cleanly).
 """
+import gzip
 import re
+import urllib.error
+import urllib.request
 from shutil import which
 from urllib.parse import urljoin, urlparse
 
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-try:
-    import requests
-    _SESS = requests.Session()
-    _SESS.headers["User-Agent"] = _UA
+_MAX_REDIRECTS = 5
 
-    def _get(url, timeout=20):
-        try:
-            r = _SESS.get(url, timeout=timeout, allow_redirects=True)
-            return r.text, r.url, {k.lower(): v for k, v in r.headers.items()}
-        except Exception:
-            return "", url, {}
-except ImportError:                          # stdlib fallback
-    import gzip
-    import urllib.request
 
-    def _get(url, timeout=20):
+def fetch(url, scope, timeout=20, method="GET", data=None, headers=None, follow=True):
+    """The engine's only HTTP client. Every hop, redirects included, is scope-checked BEFORE it
+    is requested. Returns (status, body, final_url, headers). Status 0 = network failure or an
+    out-of-scope URL. A redirect leaving scope is not followed: its own 3xx is returned."""
+    if "://" not in url:
+        url = "https://" + url
+    if not scope.in_scope_host(url):
+        return 0, "", url, {}
+    for hop in range(_MAX_REDIRECTS + 1):
+        status, body, hdrs = _request(url, timeout, method, data, headers)
+        loc = hdrs.get("location")
+        if not (follow and loc and status in (301, 302, 303, 307, 308)) or hop == _MAX_REDIRECTS:
+            break
+        nxt = urljoin(url, loc)
+        if not nxt.lower().startswith(("http://", "https://")) or not scope.in_scope_host(nxt):
+            break
+        url = nxt
+    return status, body, url, hdrs
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _request(url, timeout, method, data, headers):
+    """One request, no redirects -> (status, text, lower-cased headers)."""
+    try:
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "User-Agent": _UA, "Accept-Encoding": "gzip", **(headers or {})})
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Encoding": "gzip"})
-            r = urllib.request.urlopen(req, timeout=timeout)
-            data = r.read()
-            if r.headers.get("Content-Encoding") == "gzip":
-                data = gzip.decompress(data)
-            return data.decode("utf-8", "replace"), r.geturl(), {k.lower(): v for k, v in r.headers.items()}
-        except Exception:
-            return "", url, {}
+            r = _OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            r = e
+        with r:
+            raw = r.read()
+            hdrs = {k.lower(): v for k, v in r.headers.items()}
+            if hdrs.get("content-encoding") == "gzip" and raw:
+                raw = gzip.decompress(raw)
+            return r.status if hasattr(r, "status") else r.code, raw.decode("utf-8", "replace"), hdrs
+    except Exception:
+        return 0, "", {}
+
 
 JS_SRC = re.compile(r'<script[^>]+src=["\']([^"\']+\.js[^"\']*)["\']', re.I)
 REL_API = re.compile(
@@ -140,13 +167,13 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     for seed in (seeds or scope.seeds):
         if not scope.in_scope_host(seed):
             log(f"recon: seed {seed} not in scope — skip"); continue
-        html, final, hdrs = _get(seed)
+        _, html, final, hdrs = fetch(seed, scope)
         base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
         if not seed_base:
             seed_base = base
         log(f"recon: fetched {seed} ({len(html)} bytes, server={hdrs.get('server','?')})")
         for p in ("/robots.txt", "/sitemap.xml"):
-            t, _, _ = _get(base + p)
+            _, t = _probe(base + p, scope)
             for a, b in re.findall(r'(?:Allow|Disallow):\s*(\S+)|<loc>([^<]+)</loc>', t):
                 pp = a or b
                 if pp:
@@ -163,7 +190,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
                           "params": INPUT_NAME.findall(fm)})
 
     for ju in list(js_urls)[:max_js]:
-        js, _, _ = _get(ju)
+        _, js = _probe(ju, scope, 20)
         if js:
             js_base = f"{urlparse(ju).scheme}://{urlparse(ju).netloc}"
             _mine(js, found_rel, found_abs, js_base)
@@ -326,17 +353,11 @@ def classes_for_param(name, url=""):
 def _gau_urls(scope, log):
     """Passive: gau historical parameterized URLs (in-scope). url -> source."""
     import subprocess
-    from urllib.parse import urlparse
     if not which("gau"):
         log("params: gau not installed — skipping historical param discovery")
         return {}
-    apexes = set()
-    for s in scope.seeds:
-        h = urlparse(s if "://" in s else "//" + s).hostname
-        if h:
-            apexes.add(".".join(h.split(".")[-2:]))
     urls = {}
-    for apex in sorted(apexes):
+    for apex in scope.enum_domains(seeds_only=True):
         try:
             out = subprocess.run(["gau", apex], capture_output=True, text=True, timeout=120).stdout
         except Exception:
@@ -357,13 +378,22 @@ def _katana_urls(scope, log, depth=2, timeout=150):
         log("params: katana not installed — skipping live crawl")
         return {}
     urls, crawled = {}, 0
-    for seed in scope.seeds:
+    for seed in scope.allowed_seeds(log):
+        # katana makes its own requests, so it is confined to one in-scope host: `-fs fqdn` (its
+        # default would crawl every sibling subdomain) and no redirects. Resolve the seed's own
+        # redirect first so a "/" -> "/login" hop does not end the crawl.
+        _, _, start, _ = fetch(seed, scope)
         try:
-            out = subprocess.run(["katana", "-u", seed, "-silent", "-jc", "-d", str(depth),
-                                  "-kf", "all", "-c", "10", "-timeout", "10", "-rl", "100"],
-                                 capture_output=True, text=True, timeout=timeout).stdout
-        except Exception:
+            r = subprocess.run(["katana", "-u", start, "-silent", "-jc", "-d", str(depth),
+                                "-fs", "fqdn", "-dr",
+                                "-kf", "all", "-c", "10", "-timeout", "10", "-rl", "100"],
+                               capture_output=True, text=True, timeout=timeout)
+            out = r.stdout
+            if r.returncode:
+                log(f"params: katana failed on {start}: {r.stderr.strip()[-200:]}")
+        except Exception as e:
             out = ""
+            log(f"params: katana failed on {start}: {type(e).__name__}")
         for u in out.splitlines():
             u = u.strip()
             if u and scope.in_scope_host(u):
@@ -374,21 +404,13 @@ def _katana_urls(scope, log, depth=2, timeout=150):
     return urls
 
 
-def _probe(url, timeout=12):
-    """GET url, return (status_code, body). Status-aware (unlike _get)."""
-    import subprocess
-    try:
-        out = subprocess.run(["curl", "-s", "-m", str(timeout), "-L", "-w", "\\n__ST__%{http_code}", url],
-                             capture_output=True, text=True, timeout=timeout + 5).stdout
-        if "__ST__" in out:
-            body, st = out.rsplit("__ST__", 1)
-            return (int(st.strip()) if st.strip().isdigit() else 0), body
-        return 0, out
-    except Exception:
-        return 0, ""
+def _probe(url, scope, timeout=12):
+    """Scope-checked GET -> (status_code, body)."""
+    status, body, _, _ = fetch(url, scope, timeout)
+    return status, body
 
 
-def prune_inert_params(items, log=print):
+def prune_inert_params(items, scope, log=print):
     """Drop param items whose ENDPOINT is dead (>=400) or whose PARAM is inert (no effect on the
     response beyond echoing itself). Deterministic: marker-normalized body-diff vs the no-param
     baseline — removing the marker first neutralizes the canonical/og:url reflection trap. Keeps
@@ -399,7 +421,7 @@ def prune_inert_params(items, log=print):
         base_path = it.get("url", "").split("?", 1)[0]
         param = it.get("param", "")
         if base_path not in base_cache:
-            base_cache[base_path] = _probe(base_path)
+            base_cache[base_path] = _probe(base_path, scope)
         bcode, bbody = base_cache[base_path]
         if bcode == 0:
             kept.append(it)                            # probe FAILED (network/curl) — can't judge; keep, don't prune
@@ -408,7 +430,7 @@ def prune_inert_params(items, log=print):
         if bcode >= 400:
             dead += 1
             continue                                   # genuinely dead endpoint (real HTTP >= 400)
-        tcode, tbody = _probe(f"{base_path}?{param}={marker}")
+        tcode, tbody = _probe(f"{base_path}?{param}={marker}", scope)
         if tcode == 0:
             kept.append(it)                            # param probe failed — keep rather than silently drop
             failed += 1
@@ -456,22 +478,25 @@ def classes_for_openapi(path, method, op, secured):
     return cls[:3]
 
 
-def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-00000"):
+def auth_enforcement_sweep(spec, base, scope, log=print, junk="zzz-pentest-nonexistent-00000",
+                           allow_intrusive=False):
     """Probe each DECLARED-secured op unauthenticated; flag any that don't reject (the #1 API risk:
-    declared != enforced). SAFE: junk path-ids (destructive ops hit non-existent resources), empty
-    bodies (writes hit validation, not execution). 2xx/422 unauth = NOT enforced. Returns broken items."""
-    import urllib.request
-    import urllib.error
+    declared != enforced). Only GET ops by default: an unenforced `DELETE /cache` or `POST /send`
+    really executes, so write methods need allow_intrusive (then: junk path-ids and empty bodies).
+    2xx/422 unauth = NOT enforced; a redirect (e.g. to a login page) = enforced. Returns broken items."""
     import time
     # A global `security: []` means "no auth for the whole API" — treat as NOT secured
     # (mirror the op-level `!= []` check below), else public ops are wrongly swept as broken-auth.
     glob = spec.get("security") not in (None, [])
-    broken, n = [], 0
+    broken, n, skipped = [], 0, 0
     for path, methods in spec.get("paths", {}).items():
         for m, op in methods.items():
             if m not in ("get", "post", "put", "patch", "delete"):
                 continue
             if not (("security" in op and op["security"] != []) or ("security" not in op and glob)):
+                continue
+            if m != "get" and not allow_intrusive:
+                skipped += 1
                 continue
             url = base + path
             for pp in op.get("parameters", []):
@@ -483,22 +508,20 @@ def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-
             if q:
                 url += ("&" if "?" in url else "?") + "&".join(q)
             data = b"{}" if m in ("post", "put", "patch") else None
-            req = urllib.request.Request(url, data=data, method=m.upper(),
-                                         headers={"Accept": "application/json", "Content-Type": "application/json"})
-            try:
-                code = urllib.request.urlopen(req, timeout=10).status
-            except urllib.error.HTTPError as e:
-                code = e.code
-            except Exception:
-                code = 0
+            code = fetch(url, scope, 10, m.upper(), data, follow=False,
+                         headers={"Accept": "application/json", "Content-Type": "application/json"})[0]
+            if code == 0:
+                continue                              # not reached (network / out of scope): proves nothing
             n += 1
             if code in (200, 201, 202, 204, 422):     # reached the handler/validation unauth = NOT enforced
                 broken.append({"url": url, "param": "", "vuln_class": "auth-bypass", "source": "auth-sweep",
                                "note": f"{m.upper()} {path} -> {code} UNAUTH (declared-secured, NOT enforced)"})
             time.sleep(0.03)
+    if skipped:
+        log(f"auth-sweep: {skipped} write op(s) NOT probed (read-only run; --allow-intrusive to include)")
     if broken:
         log(f"auth-sweep: ⚠ {len(broken)}/{n} declared-secured op(s) NOT auth-enforced (BROKEN function-level auth)")
-    else:
+    elif n:
         log(f"auth-sweep: {n}/{n} declared-secured op(s) correctly enforce auth (401/403) — verified")
     return broken
 
@@ -512,16 +535,15 @@ def platform_recon(scope, log=print):
     """Probe platform/.well-known config endpoints — cheap, high-signal: Firebase config disclosure,
     OAuth/OIDC discovery (reveals authorize/token/register), robots disallows. Returns surface items."""
     import json as _json
-    from urllib.parse import urlparse
     items, seen = [], set()
-    for seed in scope.seeds:
+    for seed in scope.allowed_seeds(log):
         u = urlparse(seed if "://" in seed else "https://" + seed)
-        base = f"{u.scheme or 'https'}://{u.hostname}"
+        base = f"{u.scheme or 'https'}://{u.netloc.rpartition('@')[2]}"
         if base in seen:
             continue
         seen.add(base)
         for wk in WELLKNOWN:
-            code, body = _probe(base + wk)
+            code, body = _probe(base + wk, scope)
             if code != 200:
                 continue
             b = body.lstrip()
@@ -541,7 +563,7 @@ def platform_recon(scope, log=print):
                     items.append({"url": base + wk, "param": "", "vuln_class": "info-leak", "source": "platform",
                                   "note": "OAuth/OIDC discovery exposed"})
                     for k in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
-                        if meta.get(k):
+                        if meta.get(k) and scope.in_scope_host(str(meta[k])):
                             items.append({"url": meta[k], "param": "", "vuln_class": "oauth",
                                           "source": "platform", "note": f"OAuth {k}"})
                 except Exception:
@@ -559,17 +581,17 @@ def platform_recon(scope, log=print):
     return items
 
 
-def openapi_recon(scope, log=print):
+def openapi_recon(scope, log=print, allow_intrusive=False):
     """If the target exposes an OpenAPI schema, parse it into categorized (path,method,class) work
     units — the ideal deterministic recon for an API host. Returns already-expanded surface items."""
     import json as _json
     items = []
-    for seed in scope.seeds:
+    for seed in scope.allowed_seeds(log):
         host = seed.rstrip("/")
         if "://" not in host:
             host = "https://" + host
         for op_path in OPENAPI_PATHS:
-            code, body = _probe(host + op_path)
+            code, body = _probe(host + op_path, scope)
             if code != 200 or not body.lstrip().startswith("{"):
                 continue
             try:
@@ -583,6 +605,8 @@ def openapi_recon(scope, log=print):
             title = spec.get("info", {}).get("title", "API")
             noauth = 0
             for p, methods in paths.items():
+                if not scope.in_scope_host(host + p):       # e.g. a hostile "@evil.com/x" path
+                    continue
                 for m, opn in methods.items():
                     if m not in ("get", "post", "put", "patch", "delete"):
                         continue
@@ -596,7 +620,7 @@ def openapi_recon(scope, log=print):
                                       "note": f"{m.upper()} {p} [{'AUTH' if secured else 'NO-AUTH'}]"})
             log(f"openapi: {host}{op_path} -> '{title}', {len(paths)} path(s) "
                 f"({noauth} no-auth op(s)) -> {len(items)} categorized unit(s)")
-            items += auth_enforcement_sweep(spec, host, log)   # verify declared-secured ops actually enforce
+            items += auth_enforcement_sweep(spec, host, scope, log, allow_intrusive=allow_intrusive)   # verify declared-secured ops actually enforce
             break
     return items
 
@@ -605,7 +629,7 @@ def gather_params(scope, log=print, max_items=80):
     """Deterministic parameter discovery from TWO independent sources — gau (passive historical)
     and katana (active live crawl) — merged, scope/noise-filtered into (endpoint,param) pairs,
     then inertness-pruned so only live/processable params reach the map."""
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import parse_qs
     src = {}
     for u, s in _gau_urls(scope, log).items():
         src.setdefault(u, s)
@@ -626,7 +650,7 @@ def gather_params(scope, log=print, max_items=80):
             seen.add(key)
             items.append({"url": f"{base}?{p}=FUZZ", "param": p, "method": "GET", "source": src[u]})
     log(f"params: {len(items)} unique (endpoint,param) pair(s) from gau+katana after noise filter")
-    return prune_inert_params(items[:max_items], log)
+    return prune_inert_params(items[:max_items], scope, log)
 
 
 if __name__ == "__main__":

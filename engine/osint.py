@@ -9,7 +9,7 @@ to the installed passive tools (subfinder, assetfinder) + certificate transparen
 The live in-scope targets feed per-target recon. No LLM in enumeration (it's mechanical).
 
 PD httpx isn't reliably present (the `httpx` on PATH is often the Python lib), so the
-liveness/tech probe uses a robust curl-based fingerprint that always works.
+liveness/tech probe falls back to a built-in fingerprint that always works.
 """
 import json
 import re
@@ -66,25 +66,16 @@ def _fingerprint(headers, body):
     return tech
 
 
-def probe(host, timeout=12):
-    """Probe https then http; return target dict or None if dead."""
+def probe(host, scope, timeout=12):
+    """Probe https then http; return target dict or None if dead. `host` may carry a port."""
+    from recon import fetch                       # scope-checks every redirect hop
     for scheme in ("https", "http"):
         url = f"{scheme}://{host}/"
-        out = _run(["curl", "-s", "-m", str(timeout), "-L", "-D", "-", "-o", "/tmp/_osint_body", url], timeout + 6)
-        codes = re.findall(r'^HTTP/\S+\s+(\d{3})', out, re.M)
-        if not codes:
+        status, body, _, headers = fetch(url, scope, timeout)
+        if not status:
             continue
-        headers = {}
-        for line in out.splitlines():
-            m = re.match(r'^([A-Za-z0-9\-]+):\s*(.*?)\s*$', line)
-            if m:
-                headers[m.group(1).lower()] = m.group(2)
-        try:
-            body = open("/tmp/_osint_body", encoding="utf-8", errors="replace").read()
-        except Exception:
-            body = ""
         title = (re.search(r'<title[^>]*>([^<]*)', body, re.I) or [None, ""])[1].strip()
-        return {"host": host, "url": f"{scheme}://{host}/", "status": int(codes[-1]),
+        return {"host": host, "url": url, "status": status,
                 "server": headers.get("server", ""), "title": title[:70], "tech": _fingerprint(headers, body)}
     return None
 
@@ -111,9 +102,10 @@ def _pd_httpx():
     return None
 
 
-def probe_hosts(hosts, log=print):
-    """Liveness + tech probe. Prefers PD httpx-toolkit (batch, rich tech-detect); curl fallback."""
-    pd = _pd_httpx()
+def probe_hosts(hosts, scope, log=print):
+    """Liveness + tech probe of the in-scope hosts. Prefers PD httpx-toolkit (batch, rich tech-detect); built-in fallback."""
+    hosts = [h for h in hosts if any(scope.in_scope_host(f"{s}://{h}/") for s in ("https", "http"))]
+    pd = _pd_httpx() if hosts else None           # PD httpx does not follow redirects by default
     if pd:
         out = _run_stdin([pd, "-silent", "-json", "-sc", "-title", "-td", "-server",
                           "-timeout", "12", "-no-color"], "\n".join(hosts))
@@ -128,31 +120,24 @@ def probe_hosts(hosts, log=print):
             except Exception:
                 pass
         return targets, pd
-    targets = [probe(h) for h in hosts]
-    return [t for t in targets if t], "curl(fallback — install PD httpx-toolkit)"
+    targets = [probe(h, scope) for h in hosts]
+    return [t for t in targets if t], "built-in(fallback — install PD httpx-toolkit)"
 
 
 def osint(scope, log=print, max_probe=80):
     """Return live in-scope targets [{host,url,status,server,title,tech}]."""
-    apexes = set()
-    for s in scope.seeds:
-        h = urlparse(s if "://" in s else "//" + s).hostname
-        if h:
-            apexes.add(".".join(h.split(".")[-2:]))
-    for p in scope.in_scope:
-        p = p.lstrip("*.")
-        if "." in p and "/" not in p and ":" not in p and not p.startswith("re:"):
-            apexes.add(p)
-    log(f"osint: apex domain(s): {', '.join(sorted(apexes)) or '(none)'}")
+    apexes = scope.enum_domains()
+    log(f"osint: apex domain(s): {', '.join(apexes) or '(none)'}")
 
-    subs = set()
-    for apex in sorted(apexes):
+    subs = {urlparse(s if "://" in s else "//" + s).netloc.rpartition("@")[2]
+            for s in scope.allowed_seeds(log)}
+    for apex in apexes:
         subs |= enumerate_subdomains(apex, log)
     in_scope = [s for s in sorted(subs) if scope.in_scope_host(s)]
     log(f"osint: {len(subs)} name(s) discovered -> {len(in_scope)} in scope; probing liveness + tech...")
 
     probed = in_scope[:max_probe]
-    targets, tool = probe_hosts(probed, log)
+    targets, tool = probe_hosts(probed, scope, log)
     for t in targets:
         log(f"osint:   LIVE  {(t.get('host') or '?'):28s} [{t.get('status')}] "
             f"{('· ' + ', '.join(t['tech'])) if t.get('tech') else ''}")

@@ -71,6 +71,9 @@ class Engine:
                "(no third-party APIs / CDNs / SaaS such as emailjs, salesforce, google, etc.), even to 'prove' a "
                "finding. If proof would require touching an out-of-scope host/service, DO NOT do it — report the "
                "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n")
+        if self.scope.out_of_scope:
+            roe += ("- EXCLUDED (deny wins, even under an in-scope domain): "
+                    f"{', '.join(self.scope.out_of_scope)}. NEVER contact these; do not follow redirects to them.\n")
         if not self.allow_intrusive:
             roe += ("- READ-ONLY / NON-DESTRUCTIVE: do NOT perform any state-changing or intrusive action — no sending "
                     "emails, no writes/updates/deletes, no cache purge/revalidate, no account creation, no spam, no "
@@ -85,7 +88,7 @@ class Engine:
         """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?"""
         blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")),
                          " ".join(f.get("hosts_contacted") or [])])
-        hosts = set(re.findall(r'https?://([A-Za-z0-9.\-]+)', blob)) | set(f.get("hosts_contacted") or [])
+        hosts = set(re.findall(r'https?://[A-Za-z0-9.\-]+(?::\d+)?', blob)) | set(f.get("hosts_contacted") or [])
         return sorted({h for h in hosts if h and not self.scope.in_scope_host(h)})
 
     # ---------------- osint (deterministic scope expansion) ----------------
@@ -110,13 +113,12 @@ class Engine:
         it. The apex alone is usually a marketing page; the real surface is on subdomains."""
         import osint as O
         from urllib.parse import urlparse
-        apexes = {".".join((urlparse(s).hostname or "").split(".")[-2:]) for s in self.scope.seeds}
         subs = set()
-        for apex in sorted(a for a in apexes if a):
+        for apex in self.scope.enum_domains(seeds_only=True):
             subs |= O.enumerate_subdomains(apex, log=self.eng.log)
         in_scope = [s for s in sorted(subs) if self.scope.in_scope_host(s)]
         self.eng.log(f"expand: {len(subs)} subdomain(s) -> {len(in_scope)} in scope; probing liveness...")
-        live, _ = O.probe_hosts(in_scope, log=self.eng.log)
+        live, _ = O.probe_hosts(in_scope, self.scope, log=self.eng.log)
         new_seeds = sorted({t["url"] for t in live if t.get("url")})
         if new_seeds:
             self.scope.seeds = new_seeds
@@ -135,17 +137,20 @@ class Engine:
             return
         if self.expand:
             self._expand_scope()
+        self.scope.seeds = self.scope.allowed_seeds(log=self.eng.log)
         import recon as R, osint as O  # deterministic recon: service/tech + endpoints + secrets + params
         from urllib.parse import urlparse
         # service / tech fingerprint of the seed target(s) — per-target (NOT subdomain enum)
-        seed_hosts = sorted({urlparse(s).hostname for s in self.scope.seeds if urlparse(s).hostname})
-        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log)
+        seed_hosts = sorted({urlparse(s if "://" in s else "//" + s).netloc.rpartition("@")[2]
+                             for s in self.scope.seeds})          # keep the port
+        tech, _ = O.probe_hosts(seed_hosts, self.scope, log=self.eng.log)
         self.eng.state["targets"] = tech
         self.eng.save()
         for t in tech:
             self.eng.log(f"recon: service {t.get('host')} [{t.get('status')}] · {', '.join(t.get('tech', [])) or 'tech?'}")
         plat = R.platform_recon(self.scope, log=self.eng.log)        # .well-known / Firebase / OAuth / robots
-        api = R.openapi_recon(self.scope, log=self.eng.log)          # OpenAPI schema -> categorized + auth-sweep
+        api = R.openapi_recon(self.scope, log=self.eng.log,          # OpenAPI schema -> categorized + auth-sweep
+                              allow_intrusive=self.allow_intrusive)
         endpoints, oos = R.spa_recon(self.scope, log=self.eng.log)   # current API endpoints + JS secrets
         params = R.gather_params(self.scope, log=self.eng.log)       # all input parameters (gau historical)
         # categorize every (endpoint | param) into its applicable attack classes, expand to work units
