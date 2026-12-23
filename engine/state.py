@@ -74,8 +74,11 @@ class Engagement:
     def _key(s):
         return f"{s['url']}|{s.get('param','')}|{s.get('vuln_class','')}"
 
-    def mark_tested(self, item):
+    def mark_tested(self, item, skipped=False):
+        """skipped=True: taken off the worklist without being tested (scope / ledger)."""
         k = self._key(item)
+        if skipped and k not in self.state.setdefault("skipped", []):
+            self.state["skipped"].append(k)
         if k not in self.state["tested"]:
             self.state["tested"].append(k)
             self.save()

@@ -248,7 +248,7 @@ class Engine:
         for it in wl:
             if not self.scope.in_scope_host(it["url"]):     # belt-and-suspenders scope gate
                 self.eng.log(f"hunt: REFUSING out-of-scope {it['url']} ({self.scope.reject_reason(it['url'])})")
-                self.eng.mark_tested(it)
+                self.eng.mark_tested(it, skipped=True)
                 continue
             if self.use_memory:
                 d = memory.skip_decision(memory._host(it["url"]), tech, it)
@@ -257,7 +257,7 @@ class Engine:
                                  f"{it.get('vuln_class')}@{it['url']}")
                     if d["carry"]:
                         self.eng.confirm(d["carry"], d["carry"]["verdict"])
-                    self.eng.mark_tested(it)
+                    self.eng.mark_tested(it, skipped=True)
                     continue
             todo.append(it)
         self.eng.log(f"hunt: testing {len(todo)} item(s), {self.parallel} at a time")
@@ -320,9 +320,8 @@ class Engine:
     # ---------------- validate ----------------
     def validate(self):
         self.eng.set_phase("validate")
-        pending = [c for c in self.eng.state["candidates"]
-                   if not any(cf.get("url") == c["url"] and cf.get("vuln_class") == c["vuln_class"]
-                              for cf in self.eng.state["confirmed"])]
+        done = {self.eng._key(cf) for cf in self.eng.state["confirmed"]}
+        pending = [c for c in self.eng.state["candidates"] if self.eng._key(c) not in done]
         self.eng.log(f"validate: {len(pending)} candidate(s) to adversarially verify, {self.parallel} at a time")
         for c, v in self._run_parallel(self._validate_agent, pending):
             if v and v.get("real"):
@@ -335,7 +334,13 @@ class Engine:
                     self.eng.log(f"memory: capture skipped ({e})")
                 self.eng.log(f"validate: CONFIRMED {c['vuln_class']} @ {c['url']} ({v.get('severity','')})"
                              + (f" ⚠ scope-flagged: {', '.join(c['scope_warning'])}" if c.get('scope_warning') else ''))
+            elif not v or v.get("errored"):
+                # The verifier never reached a verdict: not a false positive. Stays pending.
+                self.eng.log(f"validate: ⚠ NOT verified ({(v or {}).get('reason', 'worker-exception')}) — "
+                             f"left for retry: {c['vuln_class']} @ {c['url']}")
             else:
+                c["rejected"] = True
+                self.eng.save()
                 self.eng.log(f"validate: rejected (false positive) {c['vuln_class']} @ {c['url']} — "
                              f"{(v or {}).get('reason', 'no verdict')}")
 
@@ -354,8 +359,8 @@ class Engine:
         r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
         if r.get("error"):
             self.eng.log(f"validate agent error: {r['error']}")
-            return {"real": False, "reason": f"verify error: {r['error']}"}
-        return A.extract_json(r["result"]) or {"real": False, "reason": "no verdict"}
+            return {"real": False, "errored": True, "reason": f"verify error: {r['error']}"}
+        return A.extract_json(r["result"]) or {"real": False, "errored": True, "reason": "no verdict"}
 
     # ---------------- report ----------------
     def report(self):
@@ -388,7 +393,11 @@ class Engine:
         open(path, "w").write("\n".join(lines))
         self.eng.log(f"report: wrote {len(c)} confirmed finding(s) -> {path}")
         try:
-            memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"], self.eng.state["confirmed"])
+            # Only real negatives feed the ledger: not skipped items, nor candidates still unverified.
+            unproven = set(self.eng.state.get("skipped", [])) | {
+                self.eng._key(x) for x in self.eng.state["candidates"] if not x.get("rejected")}
+            memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"],
+                              self.eng.state["confirmed"], unproven)
         except Exception as e:
             self.eng.log(f"memory: rollup skipped ({e})")
         return path

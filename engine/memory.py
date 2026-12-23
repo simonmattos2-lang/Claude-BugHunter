@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 SCHEMA_VERSION = 1
 MAX_BYTES = 10 * 1024 * 1024        # rotate a JSONL past 10 MB
 KEEP = 3                            # backups kept: .1 (newest) .. .3
-DEAD_CLASS_THRESHOLD = 5           # negatives before a (stack,class) is "dead"
+DEAD_CLASS_THRESHOLD = 5           # distinct (engagement, host) negatives before a (stack,class) is "dead"
 
 
 def _root():
@@ -164,16 +164,26 @@ def _write_rollup(host, tech_stack, tested, confirmed):
     os.replace(tmp, p)
 
 
-def record_run(engagement, tech_stack, tested, confirmed):
-    """End-of-run capture: negatives for tested-but-unconfirmed classes + per-host rollup."""
+def _vote(e):
+    """One negative = one (engagement, host). Rows written before `engagement` existed count per host."""
+    return e.get("engagement", ""), e.get("host")
+
+
+def record_run(engagement, tech_stack, tested, confirmed, unproven=()):
+    """End-of-run capture: negatives for tested-but-unconfirmed classes + per-host rollup.
+
+    Idempotent: `tested` is cumulative, so re-running `report` must not add evidence.
+    `unproven`: keys with no real outcome (skipped / unverified); their (host, class) is no negative."""
     root = _paths()
     sig = _stack_sig(tech_stack)
     tested_hc = {_parse_key(k) for k in tested}
     confirmed_hc = {(_host(f.get("url", "")), f.get("vuln_class", "")) for f in confirmed}
     neg = os.path.join(root, "negatives.jsonl")
-    for host, cls in tested_hc:
-        if cls and (host, cls) not in confirmed_hc:
-            _append(neg, {"schema_version": SCHEMA_VERSION, "ts": _now(),
+    seen = {(_vote(e), e.get("stack_sig"), e.get("vuln_class")) for e in _read(neg)}
+    unproven_hc = {_parse_key(k) for k in unproven}
+    for host, cls in tested_hc - confirmed_hc - unproven_hc:
+        if cls and ((engagement, host), sig, cls) not in seen:
+            _append(neg, {"schema_version": SCHEMA_VERSION, "ts": _now(), "engagement": engagement,
                           "host": host, "stack_sig": sig, "vuln_class": cls})
     for host in {h for h, _ in tested_hc} | {h for h, _ in confirmed_hc}:
         if host:
@@ -195,8 +205,8 @@ def skip_decision(host, tech_stack, item):
             return {"skip": True, "reason": "known-confirmed", "carry": carry}
     # 2) dead-class: >= threshold negatives for (stack_sig, cls) AND zero confirmations for it
     sig = _stack_sig(tech_stack)
-    negs = sum(1 for e in _read(os.path.join(root, "negatives.jsonl"))
-               if e.get("stack_sig") == sig and e.get("vuln_class") == cls)
+    negs = len({_vote(e) for e in _read(os.path.join(root, "negatives.jsonl"))
+                if e.get("stack_sig") == sig and e.get("vuln_class") == cls})
     if negs >= DEAD_CLASS_THRESHOLD:
         confirmed_here = any(_stack_sig(e.get("tech_stack", [])) == sig and e.get("vuln_class") == cls
                              for e in _read(os.path.join(root, "findings.jsonl")))
@@ -252,8 +262,12 @@ def _selftest():
         # unseen class is never skipped
         assert skip_decision("a.com", ["nextjs"], {"url": "http://a.com/x", "param": "id", "vuln_class": "rce"})["skip"] is False
         # dead-class only after >= threshold negatives with zero confirmations
-        for _ in range(DEAD_CLASS_THRESHOLD):
+        item = {"url": "http://b.com/z", "param": "q", "vuln_class": "csrf"}
+        for _ in range(DEAD_CLASS_THRESHOLD):                       # same run reported again: one vote
             record_run("e", ["django"], ["http://b.com/z|q|csrf"], [])
+        assert skip_decision("b.com", ["django"], item)["skip"] is False
+        for n in range(DEAD_CLASS_THRESHOLD - 1):
+            record_run("e", ["django"], [f"http://b{n}.com/z|q|csrf"], [])
         assert skip_decision("b.com", ["django"], {"url": "http://b.com/z", "param": "q", "vuln_class": "csrf"})["skip"] is True
         # a confirmation on that (stack,class) revives it (not dead)
         record_finding("e", "b.com", ["django"], {"url": "http://b.com/z", "param": "q", "vuln_class": "csrf", "severity": "low"}, {"reason": "x"})

@@ -65,9 +65,12 @@ Key flags: `--hunt` (opt into agents) · `--allow-intrusive` (default OFF = read
 `--parallel N` (concurrent agents, default 3) · `--phases a,b,c` (explicit override).
 
 ## Safety
-- **Read-only by default** — hunt/validate agents are told: in-scope hosts only (never
+- **Scope-checked HTTP** — recon checks every request and redirect hop against the scope before
+  sending it. A scope rule that cannot be understood stops the run instead of being ignored.
+- **Read-only by default** — the recon auth sweep sends only `GET`; hunt/validate agents are told: in-scope hosts only (never
   third-party, even to prove a finding), and no state-changing actions (no emails/writes/
-  deletes/cache-purge, don't exercise exposed creds). `--allow-intrusive` lifts this.
+  deletes/cache-purge, don't exercise exposed creds). `--allow-intrusive` lifts this,
+  including write methods in the auth sweep.
 - **Deterministic scope-audit** — every confirmed finding is checked for out-of-scope hosts in
   its PoC; any hit is flagged (⚠) in the report for review.
 - **Calibrated severity** — the adversarial validator's severity (not the hunt's raw guess) is
