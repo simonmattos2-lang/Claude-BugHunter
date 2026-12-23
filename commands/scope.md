@@ -16,10 +16,14 @@ judgment — deny wins, default deny.
 2. Checks each asset deterministically with `engine/scope.py`:
    - apex `acme.com` → the apex **and** any subdomain
    - `*.acme.com` → any subdomain (NOT the bare apex)
-   - `api.acme.com` → that exact host
-   - `10.0.0.0/8` → any IP in the CIDR
+   - `https://api.acme.com` → in scope: that exact host; out of scope: host + subdomains
+   - `dev.acme.com:8443` → in scope: that port only; out of scope: the whole host
+   - `acme.com/blog` → out of scope: blocks the **whole host** (scope is per host); in scope: error
+   - `10.0.0.0/8`, `2001:db8::/32`, `10.0.0.1-10.0.0.9` → any IP in the range
    - `re:^lab[0-9]+\.acme\.io$` → explicit regex (prefix `re:`)
-3. Prints `IN-SCOPE` / `OUT-OF-SCOPE <reason>` and exits non-zero if any asset
+3. Fails with `SCOPE ERROR` (exit 2) if a rule names a host but cannot be read. Write one
+   host per list item, with notes after ` — `.
+4. Prints `IN-SCOPE` / `OUT-OF-SCOPE <reason>` and exits non-zero if any asset
    is out of scope — so it can gate automation.
 
 ## Usage
