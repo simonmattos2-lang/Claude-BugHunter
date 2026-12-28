@@ -9,10 +9,12 @@ generated index instead of reading skills/ and docs/disclosed-reports/ directly.
 
 Run after adding/editing skills:
     python3 scripts/gen_skill_index.py
+    python3 scripts/gen_skill_index.py --check    # CI: fail if the committed index is stale
 """
 from __future__ import annotations
 import json
 import re
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -36,10 +38,15 @@ def main() -> int:
 
     reports = sorted(p.name for p in REPORTS.glob("hunt-*.md")) if REPORTS.exists() else []
 
+    content = json.dumps({"skills": skills, "reports": reports}, indent=1, sort_keys=True) + "\n"
+    if "--check" in sys.argv[1:]:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != content:
+            print(f"ERROR {OUT.relative_to(REPO)} is stale — run: python3 scripts/gen_skill_index.py")
+            return 1
+        print(f"{OUT.relative_to(REPO)} is up to date")
+        return 0
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(json.dumps(
-        {"skills": skills, "reports": reports}, indent=1, sort_keys=True) + "\n",
-        encoding="utf-8")
+    OUT.write_text(content, encoding="utf-8")
     print(f"wrote {OUT.relative_to(REPO)} — {len(skills)} skills, {len(reports)} reports")
     return 0
 
