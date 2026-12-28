@@ -9,12 +9,14 @@ versioning is loosely [SemVer](https://semver.org/) at the bundle level.
 ### Fixed
 - **Scope enforcement** — out-of-scope rules written as URLs, Markdown, `host:port`, comma lists or
   IPv6 CIDRs were silently ignored. They now block; a rule that cannot be understood is an error.
+  `scope.md` also accepts bold, plain or inline "Out of scope" titles and Portuguese ones.
   **May stop existing scope files**: the message names the line to fix.
 - **Recon safety** — seeds and every redirect hop are scope-checked, katana stays on the seed host,
   and the auth sweep sends only `GET` unless `--allow-intrusive` is given.
 - Subdomain enumeration no longer targets public suffixes (`co.uk`, `com.br`); seed ports are kept.
 - Validation resumes per parameter, and verifier errors are retried instead of logged as false positives.
 - The ledger counts one negative per engagement and host, so repeating `report` cannot kill a class.
+- `cbh recon` probes only names under the target, not unrelated certificate entries.
 - `cbh report` reads the headings and fields its own drafts use; `cbh` host ranking matches whole labels.
 - `cbh/data/skill_index.json` and `docs/skills.md` regenerated; CI now checks the index is current.
 

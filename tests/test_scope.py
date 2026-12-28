@@ -122,6 +122,27 @@ plain.example.com
             with self.subTest(line), self.assertRaisesRegex(S.ScopeError, ":4:"):
                 md(f"## In scope\n- example.com\n## Out of scope\n{line}\n")
 
+    def test_every_way_of_writing_an_exclusion_blocks(self):
+        for tail in ("**Out of scope:**\n- admin.example.com", "Out of scope\n---\n- admin.example.com",
+                     "Out of scope: admin.example.com", "- **Out of scope:** admin.example.com",
+                     "## Fora do escopo\n- admin.example.com", "## Exclusions list\n- admin.example.com",
+                     "## Do not test\n- admin.example.com", "## Out of scope\n> admin.example.com",
+                     "## Out of scope\n| Host | Note |\n|---|---|\n| admin.example.com | prod |",
+                     "## Out of scope\n- Web\n    - *admin.example.com*"):
+            with self.subTest(tail):
+                sc = md("## In scope\n- example.com\n" + tail + "\n")
+                self.assertFalse(sc.in_scope_host("admin.example.com"))
+                self.assertTrue(sc.in_scope_host("www.example.com"))
+        for tail in ("- admin.example.com (out of scope)", "- example.com (except admin.example.com)",
+                     "## Out of scope\n- x.example.com/admin.example.com"):
+            with self.subTest(tail), self.assertRaises(S.ScopeError):
+                md("## In scope\n- example.com\n" + tail + "\n")
+
+    def test_portuguese_scope_and_bare_names(self):
+        sc = md("## Em escopo\n- example.com — não usar brute force\n- intranet — portal\n"
+                "## Fora de escopo\n- wiki (interno)\n- jira, git\n")
+        self.assertEqual((sc.in_scope, sc.out_of_scope), (["example.com", "intranet"], ["wiki", "jira", "git"]))
+
     def test_scaffold_template_parses_to_default_deny(self):
         path = os.path.join(os.path.dirname(__file__), "..", "scripts", "hunt.sh")
         with open(path, encoding="utf-8") as fh:

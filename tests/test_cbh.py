@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from cbh import cli  # noqa: E402
@@ -24,6 +25,13 @@ class Report(unittest.TestCase):
 
     def test_missing_severity_defaults_to_medium(self):
         self.assertIn("**Severity:** Medium", cli.render_report(cli.parse_finding_metadata("# T\n"), "h1"))
+
+
+class Crtsh(unittest.TestCase):
+    def test_only_names_under_the_target(self):
+        rows = '[{"name_value": "a.example.com\\nme@example.com\\n*.example.com\\nother.net\\nexample.com"}]'
+        with mock.patch.object(cli, "http_get", return_value=(200, {}, rows)):
+            self.assertEqual(cli.recon_subdomains_via_crtsh("example.com"), {"a.example.com", "example.com"})
 
 
 class Rank(unittest.TestCase):

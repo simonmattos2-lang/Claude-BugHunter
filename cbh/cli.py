@@ -210,7 +210,9 @@ def recon_subdomains_via_crtsh(target: str) -> set[str]:
         nv = (r.get("name_value") or "").lower()
         for line in nv.split("\n"):
             line = line.strip()
-            if line and "*" not in line:
+            # Certificates also list e-mails and unrelated names; those must not be probed.
+            if line == target.lower() or (line.endswith("." + target.lower()) and "*" not in line
+                                          and "@" not in line):
                 subs.add(line)
     return subs
 

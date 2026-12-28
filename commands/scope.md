@@ -21,7 +21,8 @@ judgment — deny wins, default deny.
    - `acme.com/blog` → out of scope: blocks the **whole host** (scope is per host); in scope: error
    - `10.0.0.0/8`, `2001:db8::/32`, `10.0.0.1-10.0.0.9` → any IP in the range
    - `re:^lab[0-9]+\.acme\.io$` → explicit regex (prefix `re:`)
-3. Fails with `SCOPE ERROR` (exit 2) if a rule names a host but cannot be read. Write one
+3. Fails with `SCOPE ERROR` (exit 2) if a rule names a host but cannot be read, or an
+   in-scope item carries an exclusion (`example.com (except admin.example.com)`). Write one
    host per list item, with notes after ` — `.
 4. Prints `IN-SCOPE` / `OUT-OF-SCOPE <reason>` and exits non-zero if any asset
    is out of scope — so it can gate automation.

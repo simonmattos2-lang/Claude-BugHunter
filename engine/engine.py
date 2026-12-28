@@ -22,7 +22,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scope import Scope            # noqa: E402
+from scope import Scope, ScopeError  # noqa: E402
 from state import Engagement       # noqa: E402
 import agent as A                  # noqa: E402
 import memory                     # noqa: E402  (autopilot ledger; import-isolated)
@@ -321,7 +321,15 @@ class Engine:
     def validate(self):
         self.eng.set_phase("validate")
         done = {self.eng._key(cf) for cf in self.eng.state["confirmed"]}
-        pending = [c for c in self.eng.state["candidates"] if self.eng._key(c) not in done]
+        pending = []
+        for c in self.eng.state["candidates"]:
+            if self.eng._key(c) in done:
+                continue
+            why = self.scope.reject_reason(c["url"])           # scope may have changed since the hunt
+            if why:
+                self.eng.log(f"validate: REFUSING out-of-scope {c['url']} ({why})")
+                continue
+            pending.append(c)
         self.eng.log(f"validate: {len(pending)} candidate(s) to adversarially verify, {self.parallel} at a time")
         for c, v in self._run_parallel(self._validate_agent, pending):
             if v and v.get("real"):
@@ -459,8 +467,11 @@ def main():
         phases = ALL_PHASES                       # full: map then auto-test
     else:
         phases = DEFAULT_PHASES                   # default: recon -> rank -> map, then STOP for the operator
-    eng = Engine(a.scope, a.base, a.model, a.max_hunts, a.max_turns, a.timeout, a.mock,
-                 a.allow_intrusive, a.parallel, a.expand, a.use_memory)
+    try:
+        eng = Engine(a.scope, a.base, a.model, a.max_hunts, a.max_turns, a.timeout, a.mock,
+                     a.allow_intrusive, a.parallel, a.expand, a.use_memory)
+    except ScopeError as e:
+        sys.exit(f"SCOPE ERROR  {e}")
     eng.run(phases)
     print("\n" + json.dumps(eng.eng.summary(), indent=2))
     print("engagement dir:", eng.eng.dir)

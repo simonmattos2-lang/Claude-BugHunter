@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -27,12 +28,25 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(SPEC)
         elif self.path == "/away":
             code, loc = 302, f"http://localhost:{port}/secret"
+        elif self.path.startswith("/sso"):
+            code, loc = 302, f"http://localhost:{port}/sso{self.path[4:]}"
+        elif self.path == "/accent":
+            code, loc = 302, "/caf\u00e9 x"
         elif self.path in ("/near", "/login-only"):
             code, loc = 302, "/login"
         self.send_response(code)
         if loc:
             self.send_header("Location", loc)
         self.end_headers()
+        if self.path == "/stream":
+            try:
+                for _ in range(50):
+                    self.wfile.write(b"data: x\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            return
         self.wfile.write(body.encode())
 
     do_GET = do_POST = do_DELETE = _do
@@ -85,6 +99,28 @@ class ReconScope(unittest.TestCase):
         with mock.patch.object(O, "_pd_httpx", return_value=None):
             live, _ = O.probe_hosts([self.url.split("//")[1]], self.scope(), quiet)
         self.assertEqual(live[0]["url"], self.url + "/")
+
+    def test_streaming_body_is_cut_at_the_timeout(self):
+        t = time.monotonic()
+        status, body = R._probe(self.url + "/stream", self.scope(), 0.5)
+        self.assertEqual(status, 200)
+        self.assertIn("data: x", body)
+        self.assertLess(time.monotonic() - t, 2)
+
+    def test_non_ascii_redirect_is_followed(self):
+        self.assertEqual(R.fetch(self.url + "/accent", self.scope())[0], 200)
+
+    def test_url_encoding_never_hides_a_confusing_host(self):
+        self.assertEqual(R._ascii_url("https://b\u00fccher.example/a b"), "https://xn--bcher-kva.example/a%20b")
+        with mock.patch.object(R, "_request") as req:
+            for u in ("http://evil.example\\@127.0.0.1/", "http://evil.example /@127.0.0.1"):
+                self.assertEqual(R.fetch(u, self.scope())[0], 0)
+        req.assert_not_called()
+
+    def test_param_reflected_into_external_redirect_is_kept(self):
+        items = [{"url": self.url + "/sso?next=FUZZ", "param": "next"}]
+        self.assertEqual(R.prune_inert_params(items, self.scope(), quiet), items)
+        self.assertNotIn("localhost", {h for _, h, _ in self.srv.log})
 
     def test_katana_is_confined_to_the_seed_host(self):
         with mock.patch.object(R, "which", return_value="/bin/katana"), \

@@ -53,6 +53,12 @@ class Resume(unittest.TestCase):
         self.e.report()
         self.assertEqual(len(self.negatives()), 1)
 
+    def test_candidate_now_out_of_scope_is_not_validated(self):
+        self.e.eng.add_candidate({**self.item("id"), "url": "http://b.com/x"})
+        with mock.patch.object(self.e, "_validate_agent") as v:
+            self.e.validate()
+        v.assert_not_called()
+
     def test_skipped_items_are_not_negatives(self):
         self.e.eng.mark_tested(self.item("id"), skipped=True)
         self.e.report()

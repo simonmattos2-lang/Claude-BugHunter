@@ -129,6 +129,8 @@ class _Rule:
             if not deny:
                 raise bad("scope is enforced per host, so a path would authorize the whole host; "
                           "list the host itself if that is intended")
+            if not is_url and _mentions_host(u.path.strip("/").split("/")[0]):
+                raise bad("looks like two hosts joined by '/'; use one rule per host")
             self.warning = (f"out-of-scope rule {pattern!r} names a path, but scope is enforced per "
                             f"host: ALL of {host} is treated as out of scope")
         if deny:
@@ -266,7 +268,15 @@ def _selftest():
 _FILE_EXT = {"js", "txt", "html", "htm", "php", "json", "xml", "css", "asp", "aspx", "jsp", "pdf"}
 _HOSTISH = re.compile(r"(?:https?://)?(?:\*\.)?(?:[\w*-]+\.)+[^\W\d_][\w-]+|\d+(?:\.\d+){3}|"
                       r"[0-9a-f]*:[0-9a-f:]*:[0-9a-f:]*", re.I)
-_OUT_HEADING = re.compile(r"out[ -]of[ -]scope|not in scope|^(?:oos|exclusions?|excluded)(?: assets| targets)?:?$")
+_OUT_WORDS = r"out[ -]of[ -]scope|not in scope|off[ -]limits|fora d[eo] escopo"
+_OUT_HEADING = re.compile(_OUT_WORDS + r"|exclusions?|excluded|exclus[õo]es|exclu[íi]dos?|prohibited|forbidden|"
+                          r"do not test|n[ãa]o testar|^oos(?: assets| targets)?$", re.I)
+_IN_HEADING = re.compile(r"in[ -]scope|(?:em|dentro d[eo]|no) escopo", re.I)
+# A line that is only a section title, though not written as a Markdown heading ("**Out of scope:**")
+_BARE_TITLE = re.compile(r"(?:" + _OUT_WORDS + r"|oos|exclusions?|" + _IN_HEADING.pattern
+                         + r")(?: (?:assets|targets|hosts|domains))?", re.I)
+_INLINE_OUT = re.compile(r"(?:" + _OUT_WORDS + r"|oos|exclusions?)\W*:\W*(.+)", re.I)
+_EXCEPT = re.compile(r"\b(?:except|excluding|excludes?|but not|not|without|exceto|menos|n[ãa]o|sem)\b", re.I)
 
 
 def _mentions_host(text):
@@ -307,8 +317,11 @@ def _rules_from_line(text):
         more, i = w.endswith((",", ";")), i + 1
     rest = " ".join(words[i:])
     if not rules:
-        if len(words) == 1 and re.fullmatch(r"[\w-]+", _clean(text)):
-            return [_clean(text)]                                       # bare internal host name
+        if words and re.fullmatch(r"[\w-]+", _clean(words[0])) and (
+                len(words) == 1 or re.match(r"[-–—:(#]", words[1])) and not _mentions_host(text):
+            return [_clean(words[0])]                                   # bare internal host name
+        if re.fullmatch(r"[`*]*[\w-]+[`*]*(?:\s*[,;]\s*[`*]*[\w-]+[`*]*)+", text):
+            return [_clean(x) for x in re.split(r"[,;]", text)]         # "wiki, jira"
         if _mentions_host(text):
             raise ScopeError("names a host but does not start with it")
         return []
@@ -329,32 +342,38 @@ def _scope_from_md(path):
     in_scope, out_scope, section = [], [], None
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
-            s = line.strip()
-            if s.startswith("#"):
+            s = line.strip().lstrip("> ")
+            title = s.strip("*_: ")
+            if s.startswith("#") or _BARE_TITLE.fullmatch(title):
                 hashes = len(s) - len(s.lstrip("#"))
-                title = s.strip("#").strip().lower()
+                title = title.strip("#*_: ")
                 if _OUT_HEADING.search(title):
                     section = "out"
-                elif "in scope" in title or "in-scope" in title:
+                elif _IN_HEADING.search(title):
                     section = "in"
                 elif hashes <= 2:
                     section = None     # a peer-level section (## Focus areas, etc.)
                 # deeper sub-headings (### Web, #### APIs) keep the current section
                 continue
             bullet = re.match(r"(?:[-*+]|\d+[.)])\s+(.*)", s)
-            if not section or not s or s.startswith(">"):
-                continue
-            if not bullet and section == "in":
-                continue               # prose never authorizes anything
             text = bullet.group(1) if bullet else s.strip("|").strip()
+            inline = _INLINE_OUT.fullmatch(text.strip("*_ "))
+            if inline:                 # "Out of scope: admin.example.com", wherever it appears
+                text = inline.group(1)
+            deny = section == "out" or bool(inline)
+            if not s or not (section or inline) or not (bullet or deny):
+                continue               # prose never authorizes anything
             try:
                 rules = _rules_from_line(text)
                 for r in rules:
-                    _Rule(r, deny=section == "out")
+                    _Rule(r, deny=deny)
+                note = text.partition(rules[-1])[2] if rules and not deny else ""
+                if re.search(_OUT_WORDS, note, re.I) or (_EXCEPT.search(note) and _mentions_host(note)):
+                    raise ScopeError("lists an exclusion inside an in-scope item; move it to '## Out of scope'")
             except ScopeError as e:
                 raise ScopeError(f"{path}:{n}: {e}\n    {s}\n  Write one host per list item, e.g. "
                                  f"'- admin.example.com — note'.") from None
-            (in_scope if section == "in" else out_scope).extend(rules)
+            (out_scope if deny else in_scope).extend(rules)
     return Scope(in_scope=in_scope, out_of_scope=out_scope, name=path)
 
 

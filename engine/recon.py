@@ -17,17 +17,34 @@ heuristic (the agent is reserved for the HUNT phase, where judgment is needed).
 
 stdlib-only fallback; uses `requests` if available (gzip/redirects handled cleanly).
 """
-import gzip
 import re
+import time
 import urllib.error
 import urllib.request
+import zlib
 from shutil import which
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 _MAX_REDIRECTS = 5
+_MAX_BODY = 20 * 1024 * 1024
+
+
+def _ascii_url(url):
+    """Encode raw spaces and non-ASCII the way browsers do. A backslash is left alone on purpose:
+    clients disagree on it, so the scope check rejects it."""
+    m = re.match(r"(https?://)([^/?#]*)(.*)", url.strip(), re.I | re.S)
+    if not m:
+        return url
+    scheme, origin, rest = m.groups()
+    if not origin.isascii():
+        try:
+            origin = origin.encode("idna").decode("ascii")
+        except UnicodeError:
+            return url
+    return scheme + origin + re.sub(r"[ \x80-\U0010ffff]", lambda c: quote(c.group(0)), rest)
 
 
 def fetch(url, scope, timeout=20, method="GET", data=None, headers=None, follow=True):
@@ -36,6 +53,7 @@ def fetch(url, scope, timeout=20, method="GET", data=None, headers=None, follow=
     out-of-scope URL. A redirect leaving scope is not followed: its own 3xx is returned."""
     if "://" not in url:
         url = "https://" + url
+    url = _ascii_url(url)
     if not scope.in_scope_host(url):
         return 0, "", url, {}
     for hop in range(_MAX_REDIRECTS + 1):
@@ -43,7 +61,11 @@ def fetch(url, scope, timeout=20, method="GET", data=None, headers=None, follow=
         loc = hdrs.get("location")
         if not (follow and loc and status in (301, 302, 303, 307, 308)) or hop == _MAX_REDIRECTS:
             break
-        nxt = urljoin(url, loc)
+        try:                                          # http.client hands UTF-8 headers over as latin-1
+            loc = loc.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            pass
+        nxt = _ascii_url(urljoin(url, loc))
         if not nxt.lower().startswith(("http://", "https://")) or not scope.in_scope_host(nxt):
             break
         url = nxt
@@ -59,7 +81,9 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _request(url, timeout, method, data, headers):
-    """One request, no redirects -> (status, text, lower-cased headers)."""
+    """One request, no redirects -> (status, text, lower-cased headers). `timeout` also bounds the
+    body: a streaming response is cut off there (or at _MAX_BODY) and returned as read so far."""
+    deadline = time.monotonic() + timeout
     try:
         req = urllib.request.Request(url, data=data, method=method, headers={
             "User-Agent": _UA, "Accept-Encoding": "gzip", **(headers or {})})
@@ -68,10 +92,20 @@ def _request(url, timeout, method, data, headers):
         except urllib.error.HTTPError as e:
             r = e
         with r:
-            raw = r.read()
+            chunks, size = [], 0
+            while size < _MAX_BODY and time.monotonic() < deadline:
+                try:
+                    chunk = r.read1(65536)
+                except OSError:                                # stalled mid-body: keep what arrived
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            raw = b"".join(chunks)
             hdrs = {k.lower(): v for k, v in r.headers.items()}
             if hdrs.get("content-encoding") == "gzip" and raw:
-                raw = gzip.decompress(raw)
+                raw = zlib.decompressobj(31).decompress(raw, _MAX_BODY)   # tolerates a cut-off body
             return r.status if hasattr(r, "status") else r.code, raw.decode("utf-8", "replace"), hdrs
     except Exception:
         return 0, "", {}
@@ -430,13 +464,16 @@ def prune_inert_params(items, scope, log=print):
         if bcode >= 400:
             dead += 1
             continue                                   # genuinely dead endpoint (real HTTP >= 400)
-        tcode, tbody = _probe(f"{base_path}?{param}={marker}", scope)
+        tcode, tbody, _, thdrs = fetch(f"{base_path}?{param}={marker}", scope, 12)
         if tcode == 0:
             kept.append(it)                            # param probe failed — keep rather than silently drop
             failed += 1
             continue
         if tcode >= 400:
             dead += 1
+            continue
+        if marker in thdrs.get("location", ""):
+            kept.append(it)                            # value reaches a redirect (e.g. next= -> external SSO)
             continue
         norm = tbody.replace(marker, "")               # strip the param's own echo (canonical/og:url)
         if abs(len(norm) - len(bbody)) <= 8 and norm[:6000] == bbody[:6000]:
@@ -484,7 +521,6 @@ def auth_enforcement_sweep(spec, base, scope, log=print, junk="zzz-pentest-nonex
     declared != enforced). Only GET ops by default: an unenforced `DELETE /cache` or `POST /send`
     really executes, so write methods need allow_intrusive (then: junk path-ids and empty bodies).
     2xx/422 unauth = NOT enforced; a redirect (e.g. to a login page) = enforced. Returns broken items."""
-    import time
     # A global `security: []` means "no auth for the whole API" — treat as NOT secured
     # (mirror the op-level `!= []` check below), else public ops are wrongly swept as broken-auth.
     glob = spec.get("security") not in (None, [])
